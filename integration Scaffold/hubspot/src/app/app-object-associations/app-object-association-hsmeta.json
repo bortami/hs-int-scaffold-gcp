@@ -1,0 +1,8 @@
+{
+  "uid": "app-object-association-integrationScaffold",
+  "type": "app-object-association",
+  "config": {
+    "firstObjectType": "app_object",
+    "secondObjectType": "CONTACT"
+  }
+}

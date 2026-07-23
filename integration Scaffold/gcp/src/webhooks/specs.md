@@ -1,23 +1,23 @@
-# Webhooks Lambda — Specs
+# Webhooks Function — Specs
 
 ## Overview
 
-The webhooks Lambda receives real-time event notifications from HubSpot and optionally from the external system. It supplements the polling architecture — the poller is the source of truth for syncing state, but webhooks allow the integration to react immediately to specific events without waiting up to 3 minutes.
+The webhooks function receives real-time event notifications from HubSpot and optionally from the external system. It supplements the polling architecture — the poller is the source of truth for syncing state, but webhooks allow the integration to react immediately to specific events without waiting up to 3 minutes.
 
-This Lambda is optional. Not every integration will need it.
+This function is optional. Not every integration will need it.
 
 ---
 
 ## Trigger
 
-AWS API Gateway (HTTP API) — routes:
+HTTP-triggered Cloud Run function. A small router in `index.js` dispatches on path:
 
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/webhooks/hubspot` | Receive CRM event notifications from HubSpot |
 | `POST` | `/webhooks/external` | Receive event notifications from the external system (if supported) |
 
-The URL for `/webhooks/hubspot` is set in `app-hsmeta.json` → `webhooks.settings.targetUrl`.
+The function's HTTPS URL for `/webhooks/hubspot` is set in `app-hsmeta.json` → `webhooks.settings.targetUrl`. The function allows unauthenticated invocation (`allUsers` `roles/run.invoker`); authenticity is enforced in application code via signature verification.
 
 ---
 
@@ -34,13 +34,15 @@ Body: [ { subscriptionType, objectId, portalId, occurredAt, ... } ]
     └─ Process each event:
          ├─ Route by subscriptionType (contact.creation, contact.propertyChange, etc.)
          ├─ Fetch the affected HubSpot record if needed (e.g., to get current field values)
-         ├─ Determine corresponding external record via IdMap reverse lookup
+         ├─ Determine corresponding external record via idMap reverse lookup
          └─ Push change to external system (if the integration supports outbound sync)
 ```
 
 **Important**: HubSpot delivers webhook events as batches. The payload is an array. Always process all events in the batch.
 
 **Important**: HubSpot may deliver the same event more than once. All handlers must be idempotent.
+
+> Because a Cloud Run function must finish request handling before the container can be frozen, return `200` first and then do post-response processing inline within the same invocation, or hand the batch to a Pub/Sub topic and process it in a separate consumer function. Do not rely on work continuing after the HTTP response if the function may scale to zero between requests.
 
 ---
 
@@ -55,7 +57,7 @@ External system sends POST /webhooks/external
     │
     └─ Process event:
          ├─ Identify the affected external record
-         ├─ Look up corresponding HubSpot portal + object ID via IdMap
+         ├─ Look up corresponding HubSpot portal + object ID via idMap
          └─ Upsert the record in HubSpot using the portal's stored OAuth tokens
 ```
 
@@ -90,7 +92,7 @@ The poller is always authoritative. If a webhook fails or is missed, the next po
 ```
 webhooks/
 ├── specs.md            # This file
-├── index.js            # Lambda handler — routes to hubspot/external handlers
+├── index.js            # Function handler — routes to hubspot/external handlers
 ├── hubspot.js          # HubSpot event processor (signature verify + event routing)
 ├── external.js         # External event processor (integration-specific)
 └── package.json

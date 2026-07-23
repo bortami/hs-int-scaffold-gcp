@@ -1,8 +1,8 @@
-# AWS Infrastructure Specs — Terraform
+# GCP Infrastructure Specs — Terraform
 
 ## Overview
 
-This directory contains Terraform configuration that provisions all AWS resources required for the polling integration. One set of infrastructure serves all HubSpot portal installations for a given integration — multi-tenancy is handled at the application layer, not the infrastructure layer.
+This directory contains Terraform configuration that provisions all Google Cloud resources required for the polling integration. One set of infrastructure serves all HubSpot portal installations for a given integration — multi-tenancy is handled at the application layer, not the infrastructure layer.
 
 ---
 
@@ -13,14 +13,14 @@ infra/
 ├── specs.md              # This file
 ├── main.tf               # Root module — wires together all child modules
 ├── variables.tf          # Input variables (integration name, environment, etc.)
-├── outputs.tf            # Output values (table names, secret ARNs, Lambda ARN)
+├── outputs.tf            # Output values (function URLs, secret ids, service account email)
 ├── terraform.tfvars      # Environment-specific variable values (gitignored)
-├── backend.tf            # Remote state config (S3 + DynamoDB lock)
+├── backend.tf            # Remote state config (GCS bucket — native locking)
 └── modules/
-    ├── lambda/           # Poller Lambda function + EventBridge schedule
-    ├── dynamodb/         # PortalRegistry, SyncState, IdMap tables
-    ├── secrets/          # Secrets Manager base paths + app-level secret
-    └── cloudwatch/       # Log groups, metric alarms, dashboard
+    ├── functions/        # Poller, OAuth, and webhook Cloud Run functions + Cloud Scheduler
+    ├── firestore/        # Firestore database + composite indexes
+    ├── secrets/          # Secret Manager base secrets + app-level secret
+    └── monitoring/       # Log-based metrics, alert policies, dashboard, notification channel
 ```
 
 ---
@@ -29,106 +29,103 @@ infra/
 
 | Variable | Type | Description |
 |---|---|---|
-| `integration_name` | string | Slug used in resource names and secret paths (e.g., `runsignup`) |
+| `integration_name` | string | Slug used in resource names and secret ids (e.g., `runsignup`) |
 | `environment` | string | `dev`, `staging`, or `prod` |
-| `aws_region` | string | AWS region to deploy into (e.g., `us-east-1`) |
+| `project_id` | string | GCP project ID to deploy into |
+| `region` | string | GCP region to deploy into (e.g., `us-central1`) |
 | `poll_interval_minutes` | number | How often the poller runs; default `3` |
-| `lambda_timeout_seconds` | number | Lambda timeout; default `300` (5 min) |
-| `lambda_memory_mb` | number | Lambda memory allocation; default `256` |
-| `alarm_sns_topic_arn` | string | SNS topic ARN for alarm notifications |
-| `log_retention_days` | number | CloudWatch log group retention; default `30` |
+| `function_timeout_seconds` | number | Function timeout; default `300` (5 min) |
+| `function_memory` | string | Function memory allocation; default `256Mi` |
+| `notification_channel_ids` | list(string) | Monitoring notification channel IDs for alerts |
+| `log_retention_days` | number | Log bucket retention; default `30` |
 
 ---
 
 ## Modules
 
-### `modules/lambda/`
+### `modules/functions/`
 
 Provisions:
-- **Lambda function** — placeholder handler pointing to a zipped deployment artifact in S3
-- **IAM execution role** — least-privilege policy granting:
-  - `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `Scan` on the three integration tables
-  - `secretsmanager:GetSecretValue`, `PutSecretValue` on `/integrations/{name}/*`
-  - `cloudwatch:PutMetricData` on namespace `Integrations/{Name}`
-  - `logs:CreateLogStream`, `logs:PutLogEvents` on the function's log group
-- **EventBridge Scheduler** — `rate({poll_interval_minutes} minutes)` targeting the Lambda, with retry count set to `0` to prevent duplicate poll runs
-- **Lambda reserved concurrency** — set to `1` to prevent overlapping executions
+- **Poller function** — 2nd-gen Cloud Run function (`google_cloudfunctions2_function`) with a placeholder source object in a GCS source bucket. Runtime `nodejs22`.
+  - **`max_instance_count = 1`** and **container concurrency `1`** — ensures at most one poll run executes at a time, preventing overlapping executions.
+- **OAuth function** — 2nd-gen HTTP function exposing the install/callback/uninstall routes (see `gcp/src/oauth/specs.md`).
+- **Webhooks function** — 2nd-gen HTTP function exposing the HubSpot/external webhook routes (see `gcp/src/webhooks/specs.md`). Optional per integration.
+- **Runtime service account** — one dedicated service account per integration (`{integration_name}-{environment}-run@{project}.iam.gserviceaccount.com`) attached to all three functions, granted least-privilege roles:
+  - `roles/datastore.user` on the project (Firestore read/write)
+  - `roles/secretmanager.secretAccessor` on secrets matching `{integration_name}-*` (granted per-secret in `modules/secrets`)
+  - `roles/monitoring.metricWriter` (emit custom metrics)
+  - `roles/logging.logWriter` (structured logs)
+- **Cloud Scheduler job** — `{integration_name}-{environment}-poller` firing on cron `*/{poll_interval_minutes} * * * *`, HTTP target set to the poller function URL, authenticated with an **OIDC token** from an invoker service account. `retry_count = 0` to prevent duplicate poll runs.
+- **Invoker IAM** — Cloud Scheduler's invoker service account is granted `roles/run.invoker` on the poller function only; the OAuth and webhook functions allow unauthenticated invocation (`allUsers` `run.invoker`) because they are called by HubSpot and end users.
 
-Key naming convention: `{integration_name}-{environment}-poller`
+Key naming convention: `{integration_name}-{environment}-{poller|oauth|webhooks}`
 
-### `modules/dynamodb/`
+### `modules/firestore/`
 
-Terraform provisions **only the global `PortalRegistry` table**. Per-portal tables are created and deleted at runtime by the OAuth Lambda — Terraform is not involved in their lifecycle.
+Firestore is the datastore for all integration state. There are **no per-portal tables** — Firestore is a single database and per-portal isolation is achieved through the document path hierarchy (see `gcp/src/specs.md` and the README data model). There is no account-wide table ceiling to plan around.
 
-**Global table provisioned by Terraform:**
-- `{integration_name}-portal-registry`
-  - PK: `portalId` (String)
-  - Billing mode: `PAY_PER_REQUEST`
-  - Point-in-time recovery: enabled
-  - Deletion protection: enabled in `prod`
-  - Tags: `integration`, `environment`
+Terraform provisions:
+- **Firestore database** — one Native-mode database per project (`google_firestore_database`, `location_id = var.region`, `type = "FIRESTORE_NATIVE"`). Point-in-time recovery enabled; delete protection enabled in `prod`.
+- **Composite indexes** — `google_firestore_index` for any query the poller/settings UI needs (e.g., a collection-group query over `syncState` documents, or `portals` filtered by `active`).
 
-**Per-portal tables (created at install, deleted at uninstall by OAuth Lambda):**
+Collection/document layout (created at runtime by application code, not Terraform):
+```
+portals/{portalId}                                  # registry document (active, syncedObjectTypes, ...)
+portals/{portalId}/objectTypes/{objectType}         # per-object-type parent doc
+portals/{portalId}/objectTypes/{objectType}/syncState/current
+portals/{portalId}/objectTypes/{objectType}/idMap/{externalId}
+portals/{portalId}/objectTypes/{objectType}/fieldMap/{externalField}
+```
 
-For each `{objectType}` in the portal's `syncedObjectTypes`:
-- `{integration_name}-{portalId}-{objectType}-sync-state`
-- `{integration_name}-{portalId}-{objectType}-id-map`
-- `{integration_name}-{portalId}-{objectType}-field-map`
-
-All per-portal tables use `PAY_PER_REQUEST` billing and have point-in-time recovery enabled.
-
-**IAM permissions granted to Lambda by this module:**
-- `dynamodb:Scan` on the `PortalRegistry` table
-- `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `DeleteItem` on `PortalRegistry`
-- `dynamodb:CreateTable`, `DeleteTable` on tables matching `{integration_name}-*`
-- `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Scan` on tables matching `{integration_name}-*`
-
-This gives the Lambda the ability to provision and destroy per-portal tables without granting broad account-wide table access.
+Because all of a portal's data lives under `portals/{portalId}`, an uninstall is a **recursive delete of that document subtree** — a clean-slate teardown with no residual data and no tables to manage. Firestore's runtime IAM (`roles/datastore.user`) already permits create/delete of documents, so no per-portal IAM grants are needed.
 
 ### `modules/secrets/`
 
 Provisions:
-- **App-level secret** — `/integrations/{name}/app` — empty placeholder, populated manually after provisioning
-- **IAM policy document** — reusable policy that grants `GetSecretValue` on `/integrations/{name}/*`, attached to the Lambda role
+- **App-level secret** — `{integration_name}-app` — empty placeholder, populated manually after provisioning by adding a secret version. Secret Manager ids must match `[a-zA-Z0-9_-]+`, so secrets use a hyphen id scheme (see README).
+- **IAM bindings** — grants the runtime service account `roles/secretmanager.secretAccessor` on secrets matching `{integration_name}-*` (bound per-secret; for per-portal secrets created at runtime the OAuth function adds the same binding at creation time).
 
-Per-portal secrets (`/integrations/{name}/{portalId}/hubspot` and `/integrations/{name}/{portalId}/external`) are **not** created by Terraform — they are written at runtime during the OAuth install flow. Terraform only establishes the path namespace and IAM permissions.
+Per-portal secrets (`{integration_name}-{portalId}-hubspot` and `{integration_name}-{portalId}-external`) are **not** created by Terraform — they are created at runtime during the OAuth install flow. Terraform only establishes the app-level secret and the IAM permission model.
 
-### `modules/cloudwatch/`
+### `modules/monitoring/`
 
 Provisions:
-- **Log group** — `/aws/lambda/{integration_name}-{environment}-poller` with configurable retention
-- **Metric alarms** (all pointing to the SNS topic in `var.alarm_sns_topic_arn`):
-  - `PollerErrors` — Lambda errors > 0 over 5 minutes
-  - `PollerNotRunning` — missing `PollDuration` metric for > 10 minutes
+- **Log bucket / retention** — configurable retention on the `_Default` bucket or a dedicated log bucket for the functions' structured logs.
+- **Custom & log-based metrics** — the poller emits custom metrics under `custom.googleapis.com/integrations/{name}/*` (see `gcp/src/specs.md`); log-based metrics can supplement these for error counts.
+- **Alert policies** (all pointing to `var.notification_channel_ids`):
+  - `PollerErrors` — function error log entries > 0 over 5 minutes
+  - `PollerNotRunning` — absence of the `PollDuration` metric for > 10 minutes
   - `RecordsFailed` — `RecordsFailed` metric > 0 over 5 minutes
   - `HubSpotApiErrors` — > 10 errors over 15 minutes
-- **CloudWatch dashboard** — one widget per key metric, filterable by `PortalId` dimension
+- **Monitoring dashboard** — one tile per key metric, filterable by the `portalId` metric label.
 
 ---
 
 ## Remote State (`backend.tf`)
 
-- State stored in S3: `s3://{org}-terraform-state/{integration_name}/{environment}/terraform.tfstate`
-- State lock via DynamoDB table: `{org}-terraform-locks`
-- Both the S3 bucket and lock table are pre-existing shared resources, not managed here
+- State stored in GCS: `gs://{org}-terraform-state/{integration_name}/{environment}/default.tfstate`
+- **State locking is native to the GCS backend** — no separate lock table or resource is required.
+- The GCS state bucket is a pre-existing shared resource, not managed here. Enable object versioning on it for state history.
 
 ---
 
 ## Deployment Instructions
 
-1. Set AWS credentials for the target account
+1. Authenticate for the target project: `gcloud auth application-default login` and `gcloud config set project {project_id}`
 2. Copy `terraform.tfvars.example` → `terraform.tfvars` and fill in values
-3. `terraform init` — initializes backend and downloads providers
+3. `terraform init` — initializes the GCS backend and downloads the `google` provider
 4. `terraform plan` — review the resource plan
 5. `terraform apply` — provision resources
-6. Manually populate the app-level secret in Secrets Manager:
-   `/integrations/{name}/app` with `hubspotClientId`, `hubspotClientSecret`, and any app-level external API credentials
-7. Deploy the Lambda artifact (see `aws/src/specs.md`)
+6. Manually populate the app-level secret in Secret Manager:
+   `{integration_name}-app` with `hubspotClientId`, `hubspotClientSecret`, and any app-level external API credentials (add a new secret version)
+7. Deploy the function source (see `gcp/src/specs.md`)
+
+Required GCP APIs (enable via `google_project_service` in `main.tf`): `run.googleapis.com`, `cloudfunctions.googleapis.com`, `cloudbuild.googleapis.com`, `cloudscheduler.googleapis.com`, `firestore.googleapis.com`, `secretmanager.googleapis.com`, `monitoring.googleapis.com`, `logging.googleapis.com`, `eventarc.googleapis.com`.
 
 ---
 
 ## Environment Promotion
 
-- `dev` and `staging` share the same AWS account, separated by resource name prefix
-- `prod` is a separate AWS account
+- `dev` and `staging` share the same GCP project, separated by resource name prefix
+- `prod` is a separate GCP project
 - Terraform workspaces are NOT used — separate `tfvars` files per environment with the same module code

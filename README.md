@@ -33,22 +33,22 @@ Integrations/
 │   │       ├── app-objects/                # Custom CRM object definitions
 │   │       └── app-object-associations/    # Object association definitions
 │   │
-│   └── aws/                        # AWS backend
+│   └── gcp/                        # Google Cloud backend
 │       ├── infra/                  # Terraform infrastructure-as-code
 │       │   └── specs.md            # Infra specs (resources, modules, variables)
-│       └── src/                    # Lambda source code
+│       └── src/                    # Cloud Run function source code
 │           ├── specs.md            # Source overview (shared utilities, build, env vars)
-│           ├── shared/             # Shared modules (HubSpot client, DynamoDB, Secrets, logger)
-│           ├── poller/             # Scheduled polling Lambda
+│           ├── shared/             # Shared modules (HubSpot client, Firestore, Secrets, logger)
+│           ├── poller/             # Scheduled polling function
 │           │   └── specs.md        # Poller specs (flow, error handling, field mapping)
-│           ├── oauth/              # OAuth install/callback/uninstall Lambda
+│           ├── oauth/              # OAuth install/callback/uninstall function
 │           │   └── specs.md        # OAuth specs (flows, security, routes)
-│           └── webhooks/           # HubSpot + external webhook receiver Lambda
+│           └── webhooks/           # HubSpot + external webhook receiver function
 │               └── specs.md        # Webhook specs (flows, idempotency, security)
 │
 └── <IntegrationName>/              # One directory per live integration (e.g., RunSignUp/)
     ├── hubspot/                    # Copied + configured from scaffold/hubspot/
-    └── aws/                        # Copied + configured from scaffold/aws/
+    └── gcp/                        # Copied + configured from scaffold/gcp/
 ```
 
 ---
@@ -96,7 +96,7 @@ Integrations/
 
 ### Step 1 — Copy the scaffold
 
-Duplicate `integration Scaffold/` and rename it to the integration name (e.g., `RunSignUp/`). Both `hubspot/` and `aws/` subdirectories come along — configure each independently.
+Duplicate `integration Scaffold/` and rename it to the integration name (e.g., `RunSignUp/`). Both `hubspot/` and `gcp/` subdirectories come along — configure each independently.
 
 ### Step 2 — Configure the HubSpot project (`hubspot/`)
 
@@ -107,29 +107,29 @@ Duplicate `integration Scaffold/` and rename it to the integration name (e.g., `
    - Add required OAuth scopes for the HubSpot APIs needed
    - Add the external API's base URL(s) to `config.permittedUrls.fetch`
    - Update support contact info
-3. In `webhooks/webhooks-hsmeta.json` — set `targetUrl` to the API Gateway webhook endpoint; enable relevant subscriptions
+3. In `webhooks/webhooks-hsmeta.json` — set `targetUrl` to the webhooks Cloud Run function URL; enable relevant subscriptions
 4. In `workflow-actions/workflow-actions-hsmeta.json` — set `actionUrl`; define input fields for this integration
 5. Remove component directories not needed (e.g., delete `app-objects/` if no custom CRM objects)
 6. Implement `cards/NewCard.tsx` and `settings/SettingsPage.tsx`
 7. Deploy: `hs project upload && hs project deploy`
 
-### Step 3 — Provision AWS infrastructure (`aws/infra/`)
+### Step 3 — Provision GCP infrastructure (`gcp/infra/`)
 
-1. Copy `terraform.tfvars.example` → `terraform.tfvars`; fill in `integration_name`, `environment`, region, SNS topic ARN
+1. Copy `terraform.tfvars.example` → `terraform.tfvars`; fill in `integration_name`, `environment`, `project_id`, region, notification channel IDs
 2. `terraform init && terraform apply`
-3. Manually populate the app-level secret in Secrets Manager (`/integrations/{name}/app`)
+3. Manually populate the app-level secret in Secret Manager (`{integration_name}-app`) by adding a secret version
 
-### Step 4 — Deploy Lambda functions (`aws/src/`)
+### Step 4 — Deploy Cloud Run functions (`gcp/src/`)
 
 1. Implement `poller/mapper.js` — the integration-specific field mapping from external record → HubSpot properties
 2. Implement `oauth/callback.js` additions — any integration-specific steps during install (e.g., external OAuth flow)
 3. Implement `webhooks/external.js` if the external system supports outbound webhooks
-4. Build and upload each Lambda artifact to S3
-5. `terraform apply` to update Lambda with the new artifact
+4. Build and deploy each function (`gcloud functions deploy --gen2 ...`) or upload each source archive to the GCS source bucket
+5. `terraform apply` to roll the functions to the new source revision
 
 ### Step 5 — Wire up OAuth redirect URL
 
-- Set the API Gateway callback URL in `hubspot/src/app/app-hsmeta.json` → `auth.redirectUrls`
+- Set the OAuth function callback URL in `hubspot/src/app/app-hsmeta.json` → `auth.redirectUrls`
 - Set the webhook receiver URL in `webhooks/webhooks-hsmeta.json` → `config.settings.targetUrl`
 - Redeploy the HubSpot project
 
@@ -191,20 +191,20 @@ The standard integration pattern is a **polling loop**: the backend periodically
 ### How It Works
 
 ```
-EventBridge Scheduler (every 3 min)
+Cloud Scheduler (every 3 min)
         │
         ▼
-  Lambda Poller
+  Cloud Run Poller function
         │
         ├─► For each active portal installation:
         │       │
-        │       ├─► Read last cursor/timestamp from DynamoDB (sync state)
+        │       ├─► Read last cursor/timestamp from Firestore (sync state)
         │       ├─► Fetch changes from External API (since last cursor)
         │       ├─► Map external records → HubSpot properties
         │       ├─► Upsert records via HubSpot CRM API
-        │       └─► Write new cursor/timestamp back to DynamoDB
+        │       └─► Write new cursor/timestamp back to Firestore
         │
-        └─► Emit metrics & logs to CloudWatch
+        └─► Emit metrics & logs to Cloud Monitoring / Cloud Logging
 ```
 
 ### Key Design Decisions
@@ -217,187 +217,175 @@ EventBridge Scheduler (every 3 min)
 
 ---
 
-## AWS Infrastructure
+## GCP Infrastructure
 
 ### Architecture Diagram
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│                           AWS Account                            │
+│                          GCP Project                             │
 │                                                                  │
 │  ┌─────────────────┐    ┌──────────────────────────────────┐    │
-│  │ EventBridge     │    │  Lambda — Poller                  │    │
-│  │ Scheduler       │───►│  Runtime: Node.js 22.x            │    │
-│  │ rate(3 minutes) │    │  Timeout: 5 min                   │    │
-│  └─────────────────┘    │  Memory: 256 MB                   │    │
+│  │ Cloud Scheduler │    │  Cloud Run function — Poller      │    │
+│  │ */3 * * * *     │───►│  Runtime: Node.js 22 (gen2)       │    │
+│  │ (OIDC → HTTP)   │    │  Timeout: 5 min                   │    │
+│  └─────────────────┘    │  Memory: 256Mi, max instances: 1  │    │
 │                         └──────────┬─────────────────────────    │
 │                                    │                             │
 │              ┌─────────────────────┼──────────────────┐         │
 │              │                     │                   │         │
 │              ▼                     ▼                   ▼         │
 │  ┌─────────────────────┐  ┌──────────────────┐  ┌───────────┐  │
-│  │ DynamoDB            │  │ Secrets Manager  │  │CloudWatch │  │
-│  │                     │  │ /integrations/   │  │ Logs      │  │
-│  │ [global]            │  │ {name}/app       │  │ Metrics   │  │
-│  │  PortalRegistry     │  │                  │  │ Alarms    │  │
-│  │                     │  │ /integrations/   │  └───────────┘  │
-│  │ [per install]       │  │ {name}/{portal}/ │                  │
-│  │  {portal}-{obj}-    │  │  hubspot         │                  │
-│  │    SyncState        │  │  external        │                  │
-│  │    IdMap            │  └──────────────────┘                  │
-│  │    FieldMap         │                                         │
-│  └─────────────────────┘                                         │
+│  │ Firestore (Native)  │  │ Secret Manager   │  │ Cloud     │  │
+│  │                     │  │ {name}-app       │  │ Logging + │  │
+│  │ portals/{portalId}  │  │                  │  │ Monitoring│  │
+│  │   objectTypes/{obj}/│  │ {name}-{portal}- │  │ Metrics   │  │
+│  │     syncState       │  │   hubspot        │  │ Alerts    │  │
+│  │     idMap           │  │ {name}-{portal}- │  └───────────┘  │
+│  │     fieldMap        │  │   external       │                  │
+│  └─────────────────────┘  └──────────────────┘                  │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-### Compute — AWS Lambda
+### Compute — Cloud Run functions (2nd gen)
 
 | Property | Value |
 |---|---|
-| Runtime | Node.js 22.x |
-| Trigger | EventBridge Scheduler — `rate(3 minutes)` |
-| Timeout | 5 minutes (leave headroom under 15 min hard limit) |
-| Memory | 256 MB (increase if processing large page sizes) |
-| Concurrency | Reserved concurrency = 1 per integration (prevent overlapping runs) |
-| IAM Role | Least-privilege: DynamoDB read/write, Secrets Manager read, CloudWatch put metrics |
+| Runtime | Node.js 22 (2nd-gen Cloud Run function) |
+| Trigger | Cloud Scheduler — cron `*/3 * * * *` → HTTP with OIDC auth |
+| Timeout | 5 minutes (Cloud Run functions allow up to 60 min; keep headroom) |
+| Memory | 256Mi (increase if processing large page sizes) |
+| Concurrency | `max_instance_count = 1` + container concurrency `1` per integration (prevent overlapping runs) |
+| Service account | Least-privilege: Firestore user, Secret Manager accessor, Monitoring metric writer, Logging writer |
 
-**Poller Lambda responsibilities:**
-1. Load the portal registry from DynamoDB to get all active portal installations
+**Poller function responsibilities:**
+1. Load the portal registry from Firestore (`portals` where `active = true`)
 2. For each portal, read its sync state (last cursor/timestamp)
-3. Fetch credentials from Secrets Manager for that portal
+3. Fetch credentials from Secret Manager for that portal
 4. Call the external API for changes since last cursor
 5. Upsert records in HubSpot via the CRM API using the portal's stored OAuth token
-6. Refresh the HubSpot OAuth token if expired (write new token back to Secrets Manager)
-7. Write the updated cursor/timestamp to DynamoDB sync state
-8. Emit success/failure metrics to CloudWatch
+6. Refresh the HubSpot OAuth token if expired (write new token back to Secret Manager)
+7. Write the updated cursor/timestamp to Firestore sync state
+8. Emit success/failure metrics to Cloud Monitoring
 
 **Error handling:**
 - Catch and log per-portal errors without failing the entire invocation
 - On HubSpot 429 (rate limit): back off and skip remaining records for that portal in this run; they will be caught on the next poll
 - On external API errors: log and skip; preserve the previous cursor so records aren't lost
-- Lambda itself is retried by EventBridge on invocation failure (configure retry = 0 for scheduled triggers to avoid duplicate runs)
+- Cloud Scheduler is configured with `retry_count = 0` so a slow or failed run is never retried into an overlapping invocation; the next scheduled tick recovers instead
 
 ---
 
-### Storage — DynamoDB
+### Storage — Firestore (Native mode)
 
-#### Design: One Database Per Portal Installation
+#### Design: One Document Subtree Per Portal Installation
 
-Each HubSpot portal installation gets its own isolated set of DynamoDB tables. This is a deliberate security decision: a breach of one portal's data cannot expose any other portal's data, and a full uninstall is a clean table deletion with no residual data risk.
+Each HubSpot portal installation gets its own isolated document subtree rooted at `portals/{portalId}`. One portal's data is namespaced away from every other portal's, and a full uninstall is a clean recursive delete of that subtree with no residual data risk.
 
-There is one global table shared across all portals, and three per-installation tables per synced object type created at install time and destroyed at uninstall.
+Firestore is a single schemaless database, so there is **no per-portal table provisioning** and **no account-wide table ceiling** to plan around. Isolation is enforced by document path, not by physically separate tables. A single Firestore database serves all portals.
 
-#### Table Naming Convention
+#### Document Path Convention
 
 ```
-Global:
-  {integrationName}-portal-registry
+Registry (top-level collection, one document per installation):
+  portals/{portalId}
 
 Per installation, per object type:
-  {integrationName}-{portalId}-{objectType}-sync-state
-  {integrationName}-{portalId}-{objectType}-id-map
-  {integrationName}-{portalId}-{objectType}-field-map
+  portals/{portalId}/objectTypes/{objectType}/syncState/current
+  portals/{portalId}/objectTypes/{objectType}/idMap/{externalId}
+  portals/{portalId}/objectTypes/{objectType}/fieldMap/{externalField}
 
-Example (RunSignUp, portal 23786096, syncing contacts):
-  runsignup-portal-registry
-  runsignup-23786096-contacts-sync-state
-  runsignup-23786096-contacts-id-map
-  runsignup-23786096-contacts-field-map
+Example (portal 23786096, syncing contacts):
+  portals/23786096
+  portals/23786096/objectTypes/contacts/syncState/current
+  portals/23786096/objectTypes/contacts/idMap/{externalId}
+  portals/23786096/objectTypes/contacts/fieldMap/{externalField}
 ```
 
 #### Provisioning Responsibility
 
-- **`PortalRegistry`** — created by Terraform at infra setup time. Never deleted by application code.
-- **Per-portal tables** — created by the OAuth Lambda at install time. Deleted by the OAuth Lambda at uninstall time. Terraform is not involved in their lifecycle; instead, Terraform grants the Lambda IAM permission to create and delete tables matching the `{integrationName}-*` name pattern.
+- **Firestore database** — created by Terraform at infra setup time (one Native-mode database per project). Never deleted by application code.
+- **Per-portal documents** — created by the OAuth function at install time and recursively deleted by the OAuth function at uninstall. Terraform is not involved in their lifecycle; the runtime `roles/datastore.user` role already permits document create/delete, so no per-portal IAM grants are needed.
 
-#### Table Limit Planning
+#### Scaling Notes
 
-DynamoDB has a soft limit of 2,500 tables per AWS account (raisable to 10,000 by request). With 3 tables per object type per portal, capacity planning is:
-
-| Object types synced | Tables per portal | Portals at soft limit | Portals at 10k limit |
-|---|---|---|---|
-| 1 | 3 | ~833 | ~3,333 |
-| 2 | 6 | ~416 | ~1,666 |
-| 3 | 9 | ~277 | ~1,111 |
-
-Request a limit increase before launch if significant growth is expected.
+Firestore scales to millions of documents per collection with no table-count planning required. Keep an eye instead on Firestore's per-document write rate (~1 write/sec sustained per document) — the single `syncState/current` document per object type is written once per poll cycle (every 3 min), well within limits. Use collection-group indexes if you need to query across all portals (e.g., every `syncState` document at once).
 
 ---
 
-#### Global Table: `{integrationName}-portal-registry`
+#### Registry Document: `portals/{portalId}`
 
-Tracks every HubSpot portal that has installed the app. One row per installation.
+Tracks every HubSpot portal that has installed the app. One document per installation.
 
-| Attribute | Type | Description |
+| Field | Type | Description |
 |---|---|---|
-| `portalId` (PK) | String | HubSpot portal/hub ID |
-| `installedAt` | String | ISO timestamp of OAuth install |
+| `portalId` | String | HubSpot portal/hub ID (also the document ID) |
+| `installedAt` | Timestamp | Time of OAuth install |
 | `active` | Boolean | Whether this portal should be polled |
 | `externalAccountId` | String | ID of the account in the external system — not credentials |
-| `syncedObjectTypes` | List\<String\> | Object type slugs being synced (e.g., `["contacts"]`) — determines which per-portal tables exist |
+| `syncedObjectTypes` | Array\<String\> | Object type slugs being synced (e.g., `["contacts"]`) — determines which object-type subtrees exist |
 
 ---
 
-#### Per-Portal Table: `*-sync-state`
+#### Sync State Document: `.../objectTypes/{objectType}/syncState/current`
 
-One table per synced object type per portal. Tracks polling progress so the poller can resume from where it left off without re-processing records.
+One document per synced object type per portal. Tracks polling progress so the poller can resume from where it left off without re-processing records.
 
-| Attribute | Type | Description |
+| Field | Type | Description |
 |---|---|---|
-| `objectType` (PK) | String | Object type this row tracks (matches the table's object type — single-row table) |
 | `lastCursor` | String | Cursor or ISO timestamp from the last successful poll |
-| `lastPolledAt` | String | ISO timestamp of last poll attempt |
-| `lastSuccessAt` | String | ISO timestamp of last fully successful poll |
+| `lastPolledAt` | Timestamp | Time of last poll attempt |
+| `lastSuccessAt` | Timestamp | Time of last fully successful poll |
 | `consecutiveErrors` | Number | Count of consecutive failed polls (used for alerting) |
 
-#### Per-Portal Table: `*-id-map`
+#### ID Map Documents: `.../objectTypes/{objectType}/idMap/{externalId}`
 
-One table per synced object type per portal. Maps external system record IDs to HubSpot object IDs. This is the core of the least-data principle — IDs only, no record content.
+One document per external record per synced object type per portal. Maps external system record IDs to HubSpot object IDs. This is the core of the least-data principle — IDs only, no record content.
 
-| Attribute | Type | Description |
+| Field | Type | Description |
 |---|---|---|
-| `externalId` (PK) | String | Record ID from the external system |
+| `externalId` | String | Record ID from the external system (also the document ID) |
 | `hubspotObjectId` | String | Corresponding HubSpot CRM object ID |
-| `syncedAt` | String | ISO timestamp of last sync for this record |
+| `syncedAt` | Timestamp | Time of last sync for this record |
 
-#### Per-Portal Table: `*-field-map`
+#### Field Map Documents: `.../objectTypes/{objectType}/fieldMap/{externalField}`
 
-One table per synced object type per portal. Stores the field mapping configuration for this installation — which external fields map to which HubSpot properties. Allows per-portal customization of the mapping without code changes.
+One document per mapped field per synced object type per portal. Stores the field mapping configuration for this installation — which external fields map to which HubSpot properties. Allows per-portal customization of the mapping without code changes.
 
-| Attribute | Type | Description |
+| Field | Type | Description |
 |---|---|---|
-| `externalField` (PK) | String | Field name from the external system |
+| `externalField` | String | Field name from the external system (also the document ID) |
 | `hubspotProperty` | String | Target HubSpot property internal name |
 | `transformType` | String | Optional transform to apply (`none`, `uppercase`, `dateToTimestamp`, etc.) |
 | `enabled` | Boolean | Whether this mapping is active |
-| `updatedAt` | String | ISO timestamp of last configuration change |
+| `updatedAt` | Timestamp | Time of last configuration change |
 
-Default rows are written at install time from the integration's default mapping config. A portal admin can update rows via the settings UI without redeploying code.
+Default documents are written at install time from the integration's default mapping config. A portal admin can update them via the settings UI without redeploying code.
 
-**What is NOT stored in any table:**
+**What is NOT stored in Firestore:**
 - Source record field values or content from the external system
 - Copies of HubSpot record properties
 - PII (names, emails, phone numbers) — always fetched live from the authoritative system at query time
 
 ---
 
-### Key Storage — AWS Secrets Manager
+### Key Storage — Secret Manager
 
-All credentials are stored in Secrets Manager using a consistent path scheme. No credentials ever touch DynamoDB or CloudWatch logs.
+All credentials are stored in Secret Manager using a consistent id scheme. No credentials ever touch Firestore or Cloud Logging. Secret Manager ids must match `[a-zA-Z0-9_-]+`, so secrets use a hyphen id scheme; the secret **payload** is a JSON string.
 
-#### Secret Path Convention
+#### Secret ID Convention
 
 ```
-/integrations/{integrationName}/{portalId}/hubspot
-/integrations/{integrationName}/{portalId}/external
-/integrations/{integrationName}/app
+{integrationName}-{portalId}-hubspot
+{integrationName}-{portalId}-external
+{integrationName}-app
 ```
 
 #### Secret: HubSpot OAuth Tokens (per portal)
 
-Path: `/integrations/{integrationName}/{portalId}/hubspot`
+ID: `{integrationName}-{portalId}-hubspot`
 
 ```json
 {
@@ -407,12 +395,12 @@ Path: `/integrations/{integrationName}/{portalId}/hubspot`
 }
 ```
 
-- Updated in-place by the poller whenever a token refresh occurs
-- Access is scoped to the Lambda IAM role; no other service or human should have read access in production
+- Updated by the poller whenever a token refresh occurs — Secret Manager is versioned, so each refresh adds a new secret version and reads use `latest`
+- Access is scoped to the runtime service account (`roles/secretmanager.secretAccessor`); no other service or human should have read access in production
 
 #### Secret: External API Credentials (per portal)
 
-Path: `/integrations/{integrationName}/{portalId}/external`
+ID: `{integrationName}-{portalId}-external`
 
 ```json
 {
@@ -426,7 +414,7 @@ Path: `/integrations/{integrationName}/{portalId}/external`
 
 #### Secret: App-Level Secrets
 
-Path: `/integrations/{integrationName}/app`
+ID: `{integrationName}-app`
 
 ```json
 {
@@ -437,22 +425,20 @@ Path: `/integrations/{integrationName}/app`
 ```
 
 - Shared across all portals — contains the app's own credentials, not per-installation credentials
-- Rotated manually or via Secrets Manager rotation Lambda
+- Rotated manually or via a scheduled rotation function (Secret Manager rotation is triggered through Pub/Sub, not built in)
 
 ---
 
-### Observability — CloudWatch
+### Observability — Cloud Logging & Cloud Monitoring
 
-#### Log Groups
+#### Logs
 
-| Log Group | Contents |
-|---|---|
-| `/aws/lambda/{integrationName}-poller` | Structured JSON logs from the poller Lambda |
+Cloud Run functions write to Cloud Logging automatically under the `cloud_run_revision` resource, filterable by function name (`{integrationName}-{environment}-poller`). JSON lines emitted by the logger are parsed into structured `jsonPayload` fields.
 
 **Structured log format (per poll run):**
 ```json
 {
-  "level": "INFO",
+  "severity": "INFO",
   "portalId": "12345678",
   "event": "sync_complete",
   "recordsProcessed": 42,
@@ -462,9 +448,9 @@ Path: `/integrations/{integrationName}/app`
 }
 ```
 
-#### Custom Metrics (emitted via `PutMetricData`)
+#### Custom Metrics (written via the Monitoring API `createTimeSeries`)
 
-Namespace: `Integrations/{IntegrationName}`
+Metric prefix: `custom.googleapis.com/integrations/{integrationName}`
 
 | Metric | Unit | Description |
 |---|---|---|
@@ -476,32 +462,34 @@ Namespace: `Integrations/{IntegrationName}`
 | `ExternalApiErrors` | Count | Errors calling the external system |
 | `HubSpotApiErrors` | Count | Errors calling the HubSpot API |
 
-All metrics include a `PortalId` dimension where applicable to allow per-portal filtering.
+All metrics include a `portalId` metric label where applicable to allow per-portal filtering.
 
-#### Alarms
+#### Alert Policies
 
-| Alarm | Condition | Action |
+Alert policies route to Monitoring notification channels (email, PagerDuty, Slack, Pub/Sub).
+
+| Alert Policy | Condition | Action |
 |---|---|---|
-| `PollerErrors` | Lambda errors > 0 in any 5-min window | SNS → email/PagerDuty |
-| `SyncLag` | `consecutiveErrors` > 3 for any portal | SNS alert |
-| `RecordsFailed` | > 0 records failed in a run | SNS alert |
-| `PollerNotRunning` | No `PollDuration` metric for > 10 minutes | SNS alert (scheduler failure) |
-| `HubSpotApiErrors` | > 10 errors in 15 minutes | SNS alert (rate limit or outage) |
+| `PollerErrors` | Error-severity log entries > 0 in any 5-min window | Notification channel → email/PagerDuty |
+| `SyncLag` | `consecutiveErrors` > 3 for any portal | Notification channel |
+| `RecordsFailed` | > 0 records failed in a run | Notification channel |
+| `PollerNotRunning` | No `PollDuration` metric for > 10 minutes | Notification channel (scheduler failure) |
+| `HubSpotApiErrors` | > 10 errors in 15 minutes | Notification channel (rate limit or outage) |
 
 ---
 
 ### Multi-Portal Support
 
-A single Lambda deployment serves all installed portals. Each portal's data is fully isolated in its own set of DynamoDB tables. The poller:
+A single poller function deployment serves all installed portals. Each portal's data is namespaced under its own `portals/{portalId}` document subtree in Firestore. The poller:
 
-1. Scans `PortalRegistry` for all portals where `active = true`
-2. For each portal, reads `syncedObjectTypes` to know which per-portal tables exist
-3. For each object type, reads the portal's `{portalId}-{objectType}-sync-state` table for the cursor
-4. Fetches credentials from Secrets Manager using the portal's ID
-5. Processes records and writes results back to the portal's isolated tables
+1. Queries the `portals` collection for all portals where `active = true`
+2. For each portal, reads `syncedObjectTypes` to know which object-type subtrees exist
+3. For each object type, reads the portal's `objectTypes/{objectType}/syncState/current` document for the cursor
+4. Fetches credentials from Secret Manager using the portal's ID
+5. Processes records and writes results back to the portal's document subtree
 6. Emits metrics and logs tagged with `portalId` and `objectType`
 
-Adding a new portal requires no infrastructure changes — the OAuth Lambda creates the tables at install time and the poller picks up the new `PortalRegistry` row on its next run.
+Adding a new portal requires no infrastructure changes — the OAuth function writes the portal's documents at install time and the poller picks up the new `portals/{portalId}` document on its next run.
 
 ---
 
@@ -509,7 +497,7 @@ Adding a new portal requires no infrastructure changes — the OAuth Lambda crea
 
 - Shared component library: common UI patterns (auth status banner, settings form fields, data table) extracted as shared utilities
 - CLI scaffolding script: automate the copy-and-configure flow (rename UIDs, update URLs, set scopes) based on a config input
-- Backend scaffold: a companion template for the Node.js/Express OAuth handler and webhook receiver that pairs with this HubSpot project scaffold
-- IaC: Terraform or AWS CDK module that provisions the full Lambda + DynamoDB + Secrets Manager + CloudWatch stack from a single config file per integration
-- Dead-letter queue: SQS DLQ on the EventBridge target to catch and inspect failed Lambda invocations
-- Secrets rotation: automated Secrets Manager rotation Lambda for external API keys that support rotation
+- Backend scaffold: a companion template for the Node.js/Functions-Framework OAuth handler and webhook receiver that pairs with this HubSpot project scaffold
+- IaC: Terraform module (or Google Cloud Deployment Manager) that provisions the full Cloud Run functions + Firestore + Secret Manager + Cloud Monitoring stack from a single config file per integration
+- Dead-letter handling: a Pub/Sub dead-letter topic on the poller's Pub/Sub trigger (if you switch Cloud Scheduler to fire via Pub/Sub) to catch and inspect failed invocations
+- Secrets rotation: a scheduled rotation function (Cloud Scheduler → Pub/Sub → function) for external API keys that support rotation

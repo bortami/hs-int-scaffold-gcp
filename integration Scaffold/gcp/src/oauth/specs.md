@@ -1,14 +1,14 @@
-# OAuth Lambda — Specs
+# OAuth Function — Specs
 
 ## Overview
 
-The OAuth Lambda handles the HubSpot public app install lifecycle. It is exposed via AWS API Gateway (HTTP API) and manages two flows: the initial OAuth authorization and the token exchange callback. It is also responsible for app uninstall cleanup.
+The OAuth function handles the HubSpot public app install lifecycle. It is a 2nd-gen Cloud Run function with an HTTP trigger and manages two flows: the initial OAuth authorization and the token exchange callback. It is also responsible for app uninstall cleanup.
 
 ---
 
 ## Trigger
 
-AWS API Gateway (HTTP API) — routes:
+HTTP-triggered Cloud Run function. A small router in `index.js` dispatches on method + path:
 
 | Method | Path | Handler |
 |---|---|---|
@@ -16,7 +16,7 @@ AWS API Gateway (HTTP API) — routes:
 | `GET` | `/oauth/callback` | Exchange auth code for tokens; register portal |
 | `POST` | `/oauth/uninstall` | Deactivate portal on app uninstall (HubSpot webhook) |
 
-The API Gateway URL for `/oauth/callback` is the value set in `app-hsmeta.json` → `auth.redirectUrls`.
+The function's HTTPS URL for `/oauth/callback` is the value set in `app-hsmeta.json` → `auth.redirectUrls`. The function is deployed with unauthenticated invocation allowed (`allUsers` granted `roles/run.invoker`) because HubSpot and end users call it directly; request authenticity is enforced in application code (state JWT + HubSpot signature).
 
 ---
 
@@ -53,31 +53,29 @@ HubSpot redirects to GET /oauth/callback?code={authCode}&state={jwt}
     │     Body: grant_type=authorization_code, code, redirect_uri, client_id, client_secret
     │     Response: { access_token, refresh_token, expires_in }
     │
-    ├─ Write HubSpot tokens to Secrets Manager:
-    │     /integrations/{name}/{portalId}/hubspot
+    ├─ Write HubSpot tokens to Secret Manager:
+    │     {name}-{portalId}-hubspot   (creates the secret + first version)
     │
     ├─ (Integration-specific) Prompt user for external API credentials
     │     OR redirect to an external OAuth flow for the third-party system
     │
-    ├─ Write external credentials to Secrets Manager:
-    │     /integrations/{name}/{portalId}/external
+    ├─ Write external credentials to Secret Manager:
+    │     {name}-{portalId}-external
     │
     ├─ Determine which object types this portal will sync
     │     (from integration config or user selection during onboarding)
     │
-    ├─ Create per-portal DynamoDB tables for each object type:
-    │     {name}-{portalId}-{objectType}-sync-state
-    │     {name}-{portalId}-{objectType}-id-map
-    │     {name}-{portalId}-{objectType}-field-map
-    │     Wait for all tables to reach ACTIVE status before proceeding
+    ├─ Initialize per-portal Firestore documents for each object type:
+    │     portals/{portalId}/objectTypes/{objectType}/syncState/current
+    │     (Firestore is schemaless — no table creation, just initial writes)
     │
-    ├─ Seed each field-map table with the integration's default field mappings
+    ├─ Seed each objectType's fieldMap subcollection with the integration's default field mappings
     │
-    └─ Register portal in global PortalRegistry table:
-          { portalId, installedAt, active: true, externalAccountId, syncedObjectTypes }
+    └─ Register portal in the `portals` collection:
+          portals/{portalId} = { portalId, installedAt, active: true, externalAccountId, syncedObjectTypes }
 ```
 
-After the callback completes, the poller will automatically include this portal on its next run. Table creation is the last blocking step — the registry row is written only after all tables are confirmed active.
+After the callback completes, the poller will automatically include this portal on its next run. The registry document is written last, after the per-portal documents and field-map seeds are in place.
 
 ---
 
@@ -91,18 +89,15 @@ Headers: X-HubSpot-Signature-v3: {signature}
 Body: { portalId, appId, userId }
     │
     ├─ Verify HubSpot request signature (HMAC using client secret)
-    ├─ Set portal active = false in PortalRegistry (stops the poller from processing this portal)
-    ├─ Delete HubSpot tokens from Secrets Manager
-    ├─ Delete external credentials from Secrets Manager
-    ├─ Delete all per-portal DynamoDB tables:
-    │     {name}-{portalId}-{objectType}-sync-state  (for each object type)
-    │     {name}-{portalId}-{objectType}-id-map
-    │     {name}-{portalId}-{objectType}-field-map
-    │     (object types read from the PortalRegistry row before deactivating)
+    ├─ Set portal active = false in the portals/{portalId} document (stops the poller from processing this portal)
+    ├─ Delete HubSpot tokens secret from Secret Manager:  {name}-{portalId}-hubspot
+    ├─ Delete external credentials secret from Secret Manager:  {name}-{portalId}-external
+    ├─ Recursively delete the portal's Firestore subtree:
+    │     portals/{portalId} and all objectTypes/{objectType}/{syncState,idMap,fieldMap} documents beneath it
     └─ Log uninstall event
 ```
 
-Credentials are deleted before tables. The `PortalRegistry` row itself is NOT deleted — it is kept as an audit record of the installation history with `active = false`. Because tables are fully deleted on uninstall, if a portal reinstalls the integration it starts with a clean slate and the poller will perform a full initial sync.
+Credentials are deleted before the Firestore subtree. The recursive delete removes the `portals/{portalId}` document along with everything beneath it. If you want to keep an audit record of installation history instead, deactivate-only (leave `portals/{portalId}` with `active = false`) and delete just the `objectTypes` subcollections. Either way, because per-portal data is fully removed, a reinstall starts with a clean slate and the poller performs a full initial sync.
 
 ---
 
@@ -120,7 +115,7 @@ Credentials are deleted before tables. The `PortalRegistry` row itself is NOT de
 ```
 oauth/
 ├── specs.md          # This file
-├── index.js          # Lambda handler — routes to install/callback/uninstall
+├── index.js          # Function handler — routes to install/callback/uninstall
 ├── install.js        # Builds and returns the HubSpot authorization redirect
 ├── callback.js       # Token exchange, secret storage, portal registration
 ├── uninstall.js      # Portal deactivation and credential cleanup

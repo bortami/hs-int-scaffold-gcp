@@ -6,3 +6,5 @@ hubspot.config.yml
 #ai
 AGENTS.md
 CLAUDE.md
+
+.claude/

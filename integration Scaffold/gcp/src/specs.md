@@ -17,6 +17,8 @@ The backend has three responsibilities:
 src/
 ├── specs.md              # This file
 ├── shared/               # Code shared across all functions
+│   ├── auth.js           # HubSpot request signature verification (v3) + replay window
+│   ├── validate.js       # Strict request-body schema validation (anti mass-assignment)
 │   ├── hubspot.js        # HubSpot API client wrapper + token refresh logic
 │   ├── external.js       # External API client wrapper
 │   ├── firestore.js      # Firestore access layer (portal registry, sync state, id map, field map)
@@ -24,8 +26,8 @@ src/
 │   └── logger.js         # Structured JSON logger (writes to Cloud Logging)
 ├── poller/               # Scheduled polling function
 │   └── specs.md
-├── oauth/                # OAuth install + callback function (HTTP trigger)
-│   └── specs.md
+├── oauth/                # OAuth lifecycle + portal-management API (HTTP trigger)
+│   └── specs.md          # install/callback/uninstall + connection/config routes
 └── webhooks/             # HubSpot webhook receiver function (HTTP trigger)
     └── specs.md
 ```
@@ -35,6 +37,33 @@ src/
 ## Shared Utilities (`shared/`)
 
 All functions import from `shared/`. This directory is bundled into each function's deployment source.
+
+### `auth.js` — request authentication (MANDATORY on every public route)
+
+**Security invariant:** all three HTTP functions are deployed with unauthenticated invocation (`allUsers` → `roles/run.invoker`), so the internet can reach every route directly. Request authenticity is therefore enforced **in application code**, and `portalId` is **only ever trusted after a signature check passes**. No handler may read `req.query.portalId`, `req.body.portalId`, or any client-supplied portal identifier before verification succeeds.
+
+`auth.js` exports a single verification primitive used by both HubSpot-originated requests (webhooks, uninstall) and UI-extension-originated requests (`hubspot.fetch` from the settings page). The HubSpot v3 signature is computed over `method + full request URL (including query string) + raw request body + timestamp`, so the same primitive covers both cases:
+
+```
+verifyHubSpotRequest(req) → { portalId, userId, userEmail, appId } | throws 401
+```
+
+Behavior:
+- Reads `X-HubSpot-Signature-v3` and `X-HubSpot-Request-Timestamp` headers.
+- **Rejects if the timestamp is older than 5 minutes** (replay window) — returns `401`, no further processing.
+- Recomputes the v3 HMAC using the app **client secret** (from `secrets.getAppSecrets()`) over `method + reconstructed HTTPS URL + rawBody + timestamp` and compares with a **constant-time** comparison (`crypto.timingSafeEqual`, or `Signature.isValid` from `@hubspot/api-client`).
+- On success, returns the caller identity. For `hubspot.fetch` requests, HubSpot appends `portalId`, `userId`, `userEmail`, and `appId` as query parameters, and because those params are part of the signed URL they are now trustworthy — the returned `portalId` is what every downstream Firestore/Secret Manager access keys off. For HubSpot webhook/uninstall requests, `portalId` is read from the (now signature-covered) request body.
+- Requires access to the **raw, unparsed request body** for hashing — configure the Functions Framework / router to preserve `req.rawBody` and hash that, not a re-serialized object.
+
+Every HTTP handler calls `verifyHubSpotRequest(req)` as the first line of the route (except `GET /oauth/install` and `GET /oauth/callback`, which are user-initiated browser redirects authenticated by the `state` JWT — see `oauth/specs.md`). The poller is not covered here; it is authenticated at the infrastructure layer via OIDC.
+
+### `validate.js` — request-body validation (anti mass-assignment)
+
+Guards write endpoints (`POST /config`, field-map updates) against mass assignment and injection of unexpected fields. Exports strict, allow-list validators that:
+- Reject any key not in the endpoint's declared schema (no `Object.assign(record, req.body)` / `.set(req.body)` anywhere).
+- Constrain enumerations to known values (e.g., `syncDirection ∈ {external_to_hs, hs_to_external, bidirectional}`).
+- Constrain `enabledObjectTypes[]` to the integration's known object-type slugs — arbitrary strings must never reach a Firestore document path or an external-API object-type argument.
+- Return a sanitized, field-by-field object; handlers persist only that object, never the raw body.
 
 ### `hubspot.js`
 - Wraps the HubSpot CRM API (contacts, companies, objects)
